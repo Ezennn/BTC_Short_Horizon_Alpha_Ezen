@@ -1,0 +1,130 @@
+"""Run from the repo root:  python -m pytest -q"""
+import numpy as np
+import pandas as pd
+import pytest
+
+from research.aggregate import aggregate_stream, bars_from_frames, quote_bars, trade_bars
+from research.causal import check_causal
+from research.features import FEATURES, build_features, make_dataset
+from research.load import US, build_grid, clean_bbo
+
+
+def quotes(ts, bp, bq, ap, aq):
+    return pd.DataFrame({"ts_local": np.asarray(ts, dtype=np.int64), "update_id": np.arange(len(ts)),
+                         "bid_px": bp, "bid_qty": bq, "ask_px": ap, "ask_qty": aq})
+
+
+def synth(seed=0, secs=400, n_spot=5000, n_perp=7000, n_tr=1500):
+    rng = np.random.default_rng(seed)
+
+    def bbo(n, offset):
+        ts = np.sort(rng.integers(0, secs * US, n)).astype(np.int64)
+        mid = 100 + offset + np.cumsum(rng.normal(0, 0.01, n))
+        return quotes(ts, mid - 0.005, rng.uniform(0.1, 5, n), mid + 0.005, rng.uniform(0.1, 5, n))
+
+    def trades(n):
+        ts = np.sort(rng.integers(0, secs * US, n)).astype(np.int64)
+        return pd.DataFrame({"ts_local": ts, "agg_id": np.arange(n), "qty": rng.uniform(0.01, 1, n),
+                             "is_buyer_maker": rng.random(n) < 0.5})
+    return {"spot_bbo": bbo(n_spot, 0.0), "perp_bbo": bbo(n_perp, 0.02),
+            "spot_tr": trades(n_tr), "perp_tr": trades(n_tr)}
+
+
+def test_ofi_hand_example():
+    # q0 -> q1: bid size 5->7 (+2), ask size 4->3 (-1 on ask = bullish +1)  => e = 3
+    # q1 -> q2: bid price up 100 -> 100.5 with size 2 (+2), ask unchanged    => e = 2
+    q = quotes([100_000, 200_000, 300_000], [100, 100, 100.5], [5, 7, 2], [101, 101, 101], [4, 3, 3])
+    bars, _ = quote_bars(q)
+    assert len(bars) == 1 and bars.ofi.iloc[0] == pytest.approx(0 + 3 + 2)   # first row has no predecessor
+    assert bars.n_quotes.iloc[0] == 3
+
+
+def test_ofi_carries_across_chunks():
+    q = quotes([100_000, 200_000], [100, 100], [5, 7], [101, 101], [4, 3])
+    whole, _ = quote_bars(q)
+    a, prev = quote_bars(q.iloc[:1])
+    b, _ = quote_bars(q.iloc[1:], prev)
+    assert whole.ofi.sum() == pytest.approx(a.ofi.sum() + b.ofi.sum())
+
+
+def test_trade_sign_convention():
+    tr = pd.DataFrame({"ts_local": [100, 200], "qty": [2.0, 1.0], "is_buyer_maker": [False, True]})
+    b = trade_bars(tr)
+    assert b.signed_qty.iloc[0] == pytest.approx(2.0 - 1.0)    # aggressor buy +, aggressor sell -
+    assert b.tot_qty.iloc[0] == pytest.approx(3.0)
+
+
+def test_bar_contains_only_events_up_to_its_stamp():
+    q = quotes([1_000_000, 1_000_001], [100, 200], [1, 1], [101, 201], [1, 1])   # 1.000000s and 1.000001s
+    bars, _ = quote_bars(q)
+    assert list(bars.t_us) == [1 * US, 2 * US]          # the later event is NOT in the 1s bar
+    assert bars.bid_px.iloc[0] == 100
+
+
+def test_weighted_mid_limit():
+    """Q_bid -> infinity: size-weighted mid -> ask price (brief Appendix A)."""
+    secs = 40
+    ts = np.arange(0, secs * US + 1, 100_000, dtype=np.int64)
+    n = len(ts)
+    s = quotes(ts, np.full(n, 100.0), np.full(n, 1e9), np.full(n, 100.02), np.full(n, 1.0))
+    p = quotes(ts, np.full(n, 100.0), np.full(n, 1.0), np.full(n, 100.02), np.full(n, 1.0))
+    tr = pd.DataFrame({"ts_local": ts[:5], "agg_id": range(5), "qty": 1.0, "is_buyer_maker": False})
+    f = build_features(bars_from_frames(s, p, tr, tr))
+    half_spread_bp = 1e4 * 0.01 / 100.01
+    assert f["wdev_bp"].iloc[-1] == pytest.approx(half_spread_bp, rel=1e-3)   # wmid ~ ask: above mid
+    assert f["qi_spot"].iloc[-1] == pytest.approx(1.0, abs=1e-6)
+
+
+def test_full_feature_pipeline_is_causal():
+    raw = synth()
+
+    def build(r):
+        bars = bars_from_frames(r["spot_bbo"], r["perp_bbo"], r["spot_tr"], r["perp_tr"])
+        d = make_dataset(bars)
+        return d[["t_us", "mid", "feat_ok"] + FEATURES]       # NOT the labels: they legitimately use the future
+
+    n = check_causal(build, raw, cut_us=250 * US)
+    assert n > 200
+    f = build(raw)
+    assert f[FEATURES].iloc[40:].notna().all().all()           # features exist once windows are full
+
+
+def test_labels_do_use_the_future_features_do_not():
+    """Sanity inverse of the causal test: y5 at t DOES change if you delete data after t."""
+    raw = synth()
+    full = make_dataset(bars_from_frames(raw["spot_bbo"], raw["perp_bbo"], raw["spot_tr"], raw["perp_tr"]))
+    cut = 250 * US
+    tr = {k: v[v.ts_local <= cut] for k, v in raw.items()}
+    short = make_dataset(bars_from_frames(tr["spot_bbo"], tr["perp_bbo"], tr["spot_tr"], tr["perp_tr"]))
+    t = 248 * US
+    assert np.isnan(short.set_index("t_us").loc[t, "y5"]) and not np.isnan(full.set_index("t_us").loc[t, "y5"])
+
+
+def test_bar_grid_matches_reference_grid():
+    """The bars-based grid and load.build_grid must implement the same 'last quote <= t' rule."""
+    raw = synth(seed=3)
+    ref = build_grid(clean_bbo(raw["spot_bbo"].sort_values("ts_local")))
+    f = build_features(bars_from_frames(raw["spot_bbo"], raw["perp_bbo"], raw["spot_tr"], raw["perp_tr"]))
+    common = np.intersect1d(ref.t_us.to_numpy(), f.t_us.to_numpy())
+    a = ref.set_index("t_us").loc[common, "mid"].to_numpy()
+    b = f.set_index("t_us").loc[common, "mid"].to_numpy()
+    assert len(common) > 300 and np.allclose(a, b, equal_nan=True)
+
+
+def test_aggregate_stream_across_hour_boundary(tmp_path):
+    """Minute-files are partitioned by their first row's hour and can spill into the next hour."""
+    base = int(pd.Timestamp("2026-12-04 10:59:30", tz="UTC").timestamp()) * US
+    rng = np.random.default_rng(1)
+    ts = np.sort(base + rng.integers(0, 90 * US, 3000)).astype(np.int64)    # 10:59:30 -> 11:01:00
+    mid = 100 + np.cumsum(rng.normal(0, 0.01, len(ts)))
+    q = quotes(ts, mid - 0.005, rng.uniform(1, 5, len(ts)), mid + 0.005, rng.uniform(1, 5, len(ts)))
+    h10, h11 = tmp_path / "venue=v" / "stream=bookTicker" / "date=2026-12-04" / "hour=10", \
+        tmp_path / "venue=v" / "stream=bookTicker" / "date=2026-12-04" / "hour=11"
+    h10.mkdir(parents=True); h11.mkdir(parents=True)
+    split = np.searchsorted(ts, base + 40 * US)
+    q.iloc[:split + 400].to_parquet(h10 / "part-1.parquet")       # spills 400 rows into hour 11
+    q.iloc[split + 400:].to_parquet(h11 / "part-2.parquet")
+    bars, stats = aggregate_stream(tmp_path, "v", "bookTicker", verbose=False)
+    ref, _ = quote_bars(clean_bbo(q))
+    assert stats["raw_rows"] == len(q)
+    pd.testing.assert_frame_equal(bars.reset_index(drop=True), ref.reset_index(drop=True))

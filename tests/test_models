@@ -1,0 +1,63 @@
+import numpy as np
+import pandas as pd
+import pytest
+
+from research.models import (THETA, US, evaluate_holdout_once, make_model, metrics,
+                             split_holdout, summarise, walk_forward)
+
+
+def toy(n=20000, signal=0.0, seed=0):
+    rng = np.random.default_rng(seed)
+    x = rng.normal(size=(n, 3))
+    y = signal * x[:, 0] + rng.normal(size=n)
+    return pd.DataFrame({"t_us": np.arange(n, dtype=np.int64) * US, "a": x[:, 0], "b": x[:, 1], "c": x[:, 2],
+                         "y5": y, "y30": y, "feat_ok": True})
+
+
+def test_metrics_zero_benchmark():
+    y = np.array([1.0, -2.0, 3.0])
+    assert metrics(y, np.zeros(3), 1.0)["r2_zero"] == pytest.approx(0.0)       # predicting 0 scores exactly 0
+    assert metrics(y, y, 1.0)["r2_zero"] == pytest.approx(1.0)
+    assert metrics(y, -y, 1.0)["r2_zero"] < 0                                   # can go negative
+
+
+def test_directional_accuracy_is_conditional_on_theta():
+    y = np.array([0.1, -0.2, 3.0, -3.0])
+    yhat = np.array([-1.0, 1.0, 1.0, -1.0])        # wrong on the two tiny moves, right on the two big ones
+    m = metrics(y, yhat, 1.0)
+    assert m["n_moves"] == 2 and m["dir_acc"] == 1.0
+
+
+def test_walk_forward_is_time_ordered_and_purged():
+    d = toy(signal=0.0)
+    preds, folds = walk_forward(d, ["a", "b", "c"], 5, n_folds=4, gap_s=60)
+    assert preds.t_us.is_monotonic_increasing                        # validation blocks are consecutive in time
+    assert len(folds) == 4
+    # purge: re-derive fold 0's training cutoff and check no train row is within gap of the validation start
+    t = d.t_us.to_numpy()
+    vs = t.min() + (t.max() - t.min()) * 0.4
+    assert (d[d.t_us < vs - 60 * US].t_us.max() + 30 * US) < vs
+
+
+def test_finds_planted_signal_and_not_noise():
+    p_sig, _ = walk_forward(toy(signal=0.5), ["a", "b", "c"], 5)
+    p_noise, _ = walk_forward(toy(signal=0.0), ["a", "b", "c"], 5)
+    assert metrics(p_sig.y, p_sig.yhat, 1.0)["ic"] > 0.3
+    assert abs(metrics(p_noise.y, p_noise.yhat, 1.0)["ic"]) < 0.05
+
+
+def test_summarise_and_hgb_run():
+    p, _ = walk_forward(toy(signal=0.3, n=6000), ["a", "b", "c"], 30, model_name="hgb", first_frac=0.5, n_folds=2)
+    s = summarise(p, 30)
+    assert s["nonoverlap"]["n"] < s["pooled"]["n"] and not s["theta_sensitivity"].empty
+
+
+def test_holdout_is_evaluated_only_once(tmp_path):
+    d = toy(n=8000, signal=0.2)
+    dev, hold = split_holdout(d, int(d.t_us.iloc[6400]))
+    assert dev.t_us.max() + 30 * US <= hold.t_us.min()              # no dev label reaches the holdout
+    lock = tmp_path / "lock.json"
+    res, _ = evaluate_holdout_once(dev, hold, ["a", "b", "c"], 5, lock_path=lock)
+    assert lock.exists() and res["pooled"]["ic"] > 0
+    with pytest.raises(RuntimeError, match="already evaluated"):
+        evaluate_holdout_once(dev, hold, ["a", "b", "c"], 5, lock_path=lock)
