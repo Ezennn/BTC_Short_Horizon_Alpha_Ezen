@@ -62,21 +62,27 @@ def clean_rows(df: pd.DataFrame, feats, target) -> pd.DataFrame:
     return d
 
 
-def walk_forward(df, feats, h: int, model_name="ridge", alpha=1000.0,
-                 n_folds=4, gap_s=60, first_frac=0.4):
-    """Expanding-window, purged, time-ordered validation. Returns (preds, per-fold metrics)."""
-    assert gap_s >= 30, "gap must cover the longest label horizon"
-    target = f"y{h}"
-    d = clean_rows(df, feats, target)
+def time_folds(d: pd.DataFrame, n_folds=4, gap_s=60, first_frac=0.4):
+    """Yield (k, train, validation): expanding window, time-ordered, purged by gap_s seconds."""
     t = d["t_us"].to_numpy()
     edges = t.min() + (t.max() - t.min()) * np.linspace(first_frac, 1.0, n_folds + 1)
-    parts, rows = [], []
     for k in range(n_folds):
         vs, ve = edges[k], edges[k + 1]
         tr = d[d["t_us"] < vs - gap_s * US]
         va = d[(d["t_us"] >= vs) & ((d["t_us"] < ve) if k < n_folds - 1 else (d["t_us"] <= ve))]
         if len(tr) < 1000 or len(va) < 100:
             continue
+        yield k, tr, va
+
+
+def walk_forward(df, feats, h: int, model_name="ridge", alpha=1000.0,
+                 n_folds=4, gap_s=60, first_frac=0.4):
+    """Expanding-window, purged, time-ordered validation. Returns (preds, per-fold metrics)."""
+    assert gap_s >= 30, "gap must cover the longest label horizon"
+    target = f"y{h}"
+    d = clean_rows(df, feats, target)
+    parts, rows = [], []
+    for k, tr, va in time_folds(d, n_folds, gap_s, first_frac):
         mdl = make_model(model_name, alpha).fit(tr[feats].to_numpy(), tr[target].to_numpy())
         p = pd.DataFrame({"t_us": va["t_us"].to_numpy(), "y": va[target].to_numpy(),
                           "yhat": mdl.predict(va[feats].to_numpy()), "fold": k})

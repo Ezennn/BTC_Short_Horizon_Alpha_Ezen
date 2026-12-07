@@ -1,0 +1,1 @@
+The collector was ran for only 67 hours in place of the required 72 hours, this was because the project could only be started on 4th of December due to university coursework deadlines.
